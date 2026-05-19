@@ -1,0 +1,38 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info/
+
+# Virtual environments
+.venv/
+
+# uv lock & caches
+.uv-cache/
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project working data (downloads, intermediate artifacts, large outputs)
+workdir/
+presets/
+cookies_*.txt
+*.pdf
+*.mp4
+*.m4a
+*.mxl
+*.omr
+
+# Ad-hoc scratch scripts (one-shot experiments kept at repo root)
+_*.py
+
+# Plans / agent state
+.claude/

@@ -1,0 +1,36 @@
+[project]
+name = "sheetsnap"
+version = "0.1.0"
+description = "Download piano sheet-music videos and turn the on-screen score into a printable PDF."
+readme = "README.md"
+authors = [
+    { name = "oscillater", email = "chetianwen@163.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "gradio>=6.14.0",
+    "imagehash>=4.3.2",
+    "img2pdf>=0.6.3",
+    "loguru>=0.7.3",
+    "music21>=10.1.0",
+    "numpy>=2.4.6",
+    "oemer>=0.1.8",
+    "opencv-python>=4.13.0.92",
+    "pillow>=12.2.0",
+    "pydantic>=2.13.4",
+    "typer>=0.25.1",
+    "yt-dlp>=2026.3.17",
+]
+
+[project.scripts]
+sheetsnap = "sheetsnap.cli:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.3",
+    "ruff>=0.15.13",
+]
