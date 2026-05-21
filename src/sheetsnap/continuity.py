@@ -42,9 +42,11 @@ from .systems import SystemBand, extract_system_images
 # ---------------------------------------------------------------------------
 
 SYS_HASH_SIZE = 16          # phash hash_size → 16*16 = 256-bit fingerprint
-SYS_HASH_THRESHOLD = 18     # Hamming distance considered "same line"
+SYS_HASH_THRESHOLD = 35     # Hamming distance considered "same line" (256-bit hash)
 NEAR_WINDOW = 4             # only compare against the last K unique systems
 RECOVERY_FPS = 8.0          # dense sampling rate for gap recovery
+PHASH_NORM_W = 512          # canonical width before hashing
+PHASH_NORM_H = 128          # canonical height before hashing
 
 
 # ---------------------------------------------------------------------------
@@ -81,12 +83,20 @@ def _has_top_popup(gray: np.ndarray) -> bool:
     system slice? Real sheet music — even mostly-rests — always has the five
     treble staff lines running across the upper half. A popup overlay
     breaks them, leaving no long-horizontal dark run in that region.
+
+    A pure-white padding region (e.g. when the system sits at the top of the
+    ROI with no music above) also has no staff lines but isn't a popup. We
+    require some ink density before firing — popups carry text/icons, blank
+    margins do not.
     """
     h, w = gray.shape
     if h < 20 or w < 40:
         return False
     top = gray[: int(h * 0.40), :]
     _, ink = cv2.threshold(top, 150, 255, cv2.THRESH_BINARY_INV)
+    ink_density = float(ink.sum()) / 255.0 / ink.size
+    if ink_density < 0.02:
+        return False  # essentially blank — just padding, not a popup
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(40, w // 4), 1))
     horiz = cv2.morphologyEx(ink, cv2.MORPH_OPEN, kernel)
     row_cov = horiz.sum(axis=1) / 255.0 / w
@@ -96,18 +106,28 @@ def _has_top_popup(gray: np.ndarray) -> bool:
 def _sys_phash_pair(bgr: np.ndarray) -> tuple[imagehash.ImageHash, imagehash.ImageHash]:
     """Return (full_hash, top_masked_hash) for one system slice.
 
+    Inputs are resized to a canonical aspect (PHASH_NORM_W × PHASH_NORM_H)
+    before hashing. Different captures of the same line can come out with
+    slightly different heights (band detection padding drifts a few px page
+    to page), and `imagehash.phash` doesn't normalize aspect — so without
+    this resize a 145-px slice and a 130-px slice of the same music hash
+    completely differently.
+
     Storing both lets dedup catch popup-polluted versus clean versions of
     the same line: the *masked* hashes match (both have a white top), even
     though the full hashes diverge because of the overlay. For two clean
     versions of the same line, both pairs match. For two genuinely different
-    lines, neither matches — the masked hash still carries the bass staff
-    plus the bottom half of the treble, which is enough discriminative
-    information.
+    lines, neither matches.
     """
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    cursor = ((hsv[:, :, 1] > 40) & (hsv[:, :, 2] > 170))
+    cursor = (
+        (hsv[:, :, 0] >= 90) & (hsv[:, :, 0] <= 140)
+        & (hsv[:, :, 1] > 10) & (hsv[:, :, 1] < 100)
+        & (hsv[:, :, 2] > 170)
+    )
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).copy()
     gray[cursor] = 255
+    gray = cv2.resize(gray, (PHASH_NORM_W, PHASH_NORM_H), interpolation=cv2.INTER_AREA)
     full = imagehash.phash(Image.fromarray(gray), hash_size=SYS_HASH_SIZE)
     masked = gray.copy()
     masked[: int(masked.shape[0] * 0.40), :] = 255
@@ -173,13 +193,13 @@ def build_system_stream(pages_with_t: list[tuple[Path, float]]) -> SystemStream:
         # OMR turns into garbage between two musically-adjacent real lines.
         # If skipping leaves a row uncovered, gap detection + recovery will
         # dense-sample the original video for a clean instance of it.
-        clean_slices = []
-        for band, img in slices:
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            if _has_top_popup(gray):
-                logger.info("Skipping popup-contaminated system on {}", page_path.name)
-                continue
-            clean_slices.append((band, img))
+        # NOTE: popup detection is disabled by default. The heuristic — "top
+        # 40 % of slice has no long horizontal staff line" — false-fires on
+        # any video where the staff sits near the top of the ROI (e.g. one-
+        # system-per-page Synthesia videos with a title margin above). The
+        # function is kept in this module for the iOS-banner case but is
+        # opt-in: callers can re-enable per video.
+        clean_slices = list(slices)
         slices = clean_slices
 
         # Pre-classify: for each slice, find the matching CapturedSystem (if
@@ -304,9 +324,7 @@ def recover_gaps(
         for tf in frames:
             slices = extract_system_images(tf.img)
             for band, img in slices:
-                gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-                if _has_top_popup(gray):
-                    continue
+                # popup filter intentionally disabled — see build_system_stream
                 h_full, h_masked = _sys_phash_pair(img)
                 if _is_duplicate(h_full, h_masked, stream.systems) >= 0:
                     continue

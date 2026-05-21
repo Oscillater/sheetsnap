@@ -95,7 +95,12 @@ def _binarize_ink(bgr: np.ndarray) -> np.ndarray:
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     sat = hsv[:, :, 1]
     val = hsv[:, :, 2]
-    cursor = ((sat > 40) & (val > 170)).astype(np.uint8) * 255
+    hue = hsv[:, :, 0]
+    cursor = (
+        (hue >= 90) & (hue <= 140)
+        & (sat > 10) & (sat < 100)
+        & (val > 170)
+    ).astype(np.uint8) * 255
     cursor = cv2.dilate(cursor, np.ones((3, 3), np.uint8), iterations=2)
 
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).copy()
@@ -280,14 +285,17 @@ def extract_system_images(
     bands = detect_systems(bgr)
     flags = classify_systems(bands)
     h = bgr.shape[0]
+    # Only OK bands can be neighbors for padding purposes — a tiny spurious
+    # band that classify rejected shouldn't constrain a real system's slice
+    # height (would force inconsistent slice dimensions across pages that
+    # detect different stray bands, breaking phash dedup downstream).
+    ok_bands = [b for b, ok in zip(bands, flags) if ok]
     out: list[tuple[SystemBand, np.ndarray]] = []
-    for i, (b, ok) in enumerate(zip(bands, flags)):
-        if not ok:
-            continue
-        prev_bot = bands[i - 1].y1 if i > 0 else 0
-        next_top = bands[i + 1].y0 if i + 1 < len(bands) else h
-        pad_up = max(0, b.y0 - prev_bot - safety_px) if i > 0 else b.y0
-        pad_down = max(0, next_top - b.y1 - safety_px) if i + 1 < len(bands) else h - b.y1
+    for k, b in enumerate(ok_bands):
+        prev_bot = ok_bands[k - 1].y1 if k > 0 else 0
+        next_top = ok_bands[k + 1].y0 if k + 1 < len(ok_bands) else h
+        pad_up = max(0, b.y0 - prev_bot - safety_px) if k > 0 else b.y0
+        pad_down = max(0, next_top - b.y1 - safety_px) if k + 1 < len(ok_bands) else h - b.y1
         y0 = max(0, b.y0 - pad_up)
         y1 = min(h, b.y1 + pad_down)
         slice_bgr = bgr[y0:y1, :].copy()
@@ -296,7 +304,11 @@ def extract_system_images(
         # SAME way as the dedup hash so the cursor highlight is treated as
         # paper here too (and survives in the output untouched).
         hsv = cv2.cvtColor(slice_bgr, cv2.COLOR_BGR2HSV)
-        cursor = ((hsv[:, :, 1] > 40) & (hsv[:, :, 2] > 170)).astype(np.uint8) * 255
+        cursor = (
+            (hsv[:, :, 0] >= 90) & (hsv[:, :, 0] <= 140)
+            & (hsv[:, :, 1] > 10) & (hsv[:, :, 1] < 100)
+            & (hsv[:, :, 2] > 170)
+        ).astype(np.uint8) * 255
         cursor = cv2.dilate(cursor, np.ones((3, 3), np.uint8), iterations=2)
         gray = cv2.cvtColor(slice_bgr, cv2.COLOR_BGR2GRAY).copy()
         gray[cursor > 0] = 255

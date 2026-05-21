@@ -3,26 +3,28 @@
 Turn a piano-tutorial video (Bilibili / YouTube / anything `yt-dlp` supports)
 into printable sheet music.
 
-`sheetsnap` watches the video frame-by-frame, finds the sheet-music region,
-cuts out each grand-staff system, dedups the same system across pages, and
-hands the result either to an OMR engine (for editable **MusicXML / PDF**)
-or directly to an image composer (for a **visually identical PDF** with no
-transcription errors).
+`sheetsnap` watches the video, tracks the playback cursor across the sheet,
+cuts every measure as cursor crosses each barline, and lays the resulting
+measure images out as a printable PDF — in the order they were actually
+played.
 
-> **Status:** early. Best on "writing-animation" / page-turn style videos.
-> Continuous-scroll layouts are on the roadmap.
+> **Status:** the cursor-trajectory pipeline works on three reference
+> videos (Synthesia-style scroll, page-jump multi-system, single-system
+> with Synthesia keyboard). Multi-page screen recordings of notation
+> software (MuseScore etc.) are not yet supported.
 
 ---
 
-## Why two output paths?
+## Two pipelines
 
-| Path | What you get | When to use |
+| Pipeline | What it does | Best for |
 |---|---|---|
-| `audiveris` / `oemer` → MusicXML → PDF | Editable, transposable, MIDI-able | You'll re-engrave or import into a DAW |
-| `compose_pdf` → image-stacked PDF | Pixel-perfect rendering, zero OMR errors | You just want to read & play |
+| **`measures` (cursor-trajectory)** | Tracks the cursor, detects per-row barlines, emits one image per measure in playback order | Videos with a visible playback cursor (Synthesia, writing-animation, scroll) |
+| **`omr` (legacy page-stack)** | Dedups full-page snapshots, runs Audiveris/oemer per system, outputs MusicXML + PDF | Videos that show static pages with no cursor, when you want editable output |
 
-OMR has a hard accuracy ceiling on low-resolution video frames; the image
-path bypasses it entirely.
+The two paths share the download / ROI / cursor utilities but produce
+different output formats. The OMR path also still feeds into
+`compose_pdf.systems_to_pdf` for an OMR-free visual PDF.
 
 ---
 
@@ -36,7 +38,7 @@ cd sheetsnap
 uv sync
 ```
 
-External tools (only needed for the OMR path):
+External tools — **only needed for the legacy OMR path**:
 
 | Tool | Why | Env override |
 |---|---|---|
@@ -45,56 +47,110 @@ External tools (only needed for the OMR path):
 | [MuseScore 4](https://musescore.org/) | MusicXML → PDF | `SHEETSNAP_MUSESCORE` |
 | [Tesseract](https://github.com/tesseract-ocr/tesseract) `tessdata` | Audiveris text OCR | `TESSDATA_PREFIX` |
 
-The image-PDF path (`compose_pdf`) has no external dependencies.
+The cursor-trajectory + image-PDF paths have no external dependencies.
 
 ---
 
-## Quickstart
+## Quickstart — cursor pipeline (recommended)
+
+The cursor pipeline is currently driven by `_spike_measures.py`. Add your
+video to the `CASES` list with an ROI (the sheet-music area of the
+frame) and run:
 
 ```bash
-# 1. Pick a region of interest on the first frame (saves a per-channel preset)
-uv run sheetsnap ui              # → http://127.0.0.1:7860
+uv run python _spike_measures.py
+```
 
-# 2. Run the full pipeline
-uv run sheetsnap run "https://www.bilibili.com/video/BVxxxxxxxxxxx"
+Output per video (`workdir/<video_id>/`):
 
-# Variants
-uv run sheetsnap run <URL> --omr audiveris    # default
-uv run sheetsnap run <URL> --omr oemer        # deep-learning OMR
-uv run sheetsnap run <URL> --skip-omr         # stop after page extraction
-uv run sheetsnap run <URL> --cookies-file cookies.txt   # high-quality Bilibili streams
+```
+source.mp4                       # downloaded video
+measures/
+    measure_0001.png             # one image per measure, in playback order
+    ...
+    sequence.json                # idx, t_emit, scene_idx, gs_idx, interval_idx, phash
+score_measures.pdf               # measures packed row-major into A4 pages
+```
 
-# Image-stacked PDF (no OMR)
-uv run python -m sheetsnap.compose_pdf workdir/<video_id>/systems score.pdf 6
-#                                              ^^^                          ^
-#                                              systems dir                  rows per A4 page
+For visual debug of how the algorithm sees each scene:
+
+```bash
+uv run python _dump_scene_debug.py
+# → workdir/<video_id>/debug_scenes/scene_NNN_tNN/
+#     full_annot.png  (snapshot with yellow grand-staff boxes + red barlines)
+#     row_0.png       (each row cropped, with barlines marked)
+#     row_0_measures/measure_00.png  (each individual measure)
+```
+
+## Quickstart — legacy OMR pipeline
+
+```bash
+uv run sheetsnap ui              # ROI picker → http://127.0.0.1:7860
+uv run sheetsnap run "<URL>"
+uv run sheetsnap run "<URL>" --omr audiveris   # default
+uv run sheetsnap run "<URL>" --omr oemer       # deep-learning OMR
+uv run sheetsnap run "<URL>" --skip-omr        # stop after page extraction
+uv run sheetsnap run "<URL>" --cookies-file cookies.txt
 ```
 
 Re-running the same URL is cached at every stage.
 
 ---
 
-## Output layout
+## How the cursor pipeline works
 
 ```
-workdir/<video_id>/
-├── source.mp4                  # cached download
-├── pages/                      # deduplicated full-page snapshots
-│   ├── page_0001.png
-│   └── manifest.json           # page → video timestamp
-├── systems/                    # one PNG per grand-staff system, in score order
-│   ├── system_0001.png
-│   └── manifest.json
-├── omr/<backend>/
-│   ├── per_page/               # raw per-system MusicXML
-│   └── score.musicxml          # merged + renumbered + relaid out
-├── score_<backend>.pdf         # OMR path output
-└── score_visual.pdf            # image-stacked output
+URL ──► download (yt-dlp)
+     ──► cursor.calibrate
+     │       Detect static UI elements (titles, clefs drawn in cursor color)
+     │       so they don't get confused with the moving playback cursor.
+     │
+     ──► trajectory.analyze_trajectory
+     │       Sample frames at 6 fps, detect cursor per frame, segment into
+     │       scenes by cursor-x backjump. Each scene picks a representative
+     │       snapshot (cursor's rightmost reach).
+     │
+     ──► barlines.find_grand_staff_rows  (per scene snapshot)
+     │       For each grand staff in the snapshot:
+     │         - find treble + bass via row-bucket coverage
+     │         - the inter-staff gap is the inspection region
+     │         - a column with ≥85 % ink fraction in the gap = barline
+     │       Returns a list of GrandStaffRow, one per row visible.
+     │
+     ──► measures.emit_measure_sequence
+     │       For each cursor sample (t, x, gs_idx):
+     │         which barline interval does cursor.x fall in?
+     │       On every interval change → emit the measure being left.
+     │       On scene boundary → phash-compare last-old-measure vs
+     │         first-new-measure: scroll overlap (skip emit) vs page jump (emit).
+     │       Back-fill leading intervals on scene 0 (intro) and on jump
+     │         boundaries (new musical material).
+     │
+     ──► measures.save_measures + compose_pdf.measures_to_pdf
+             measure_NNNN.png + sequence.json + score_measures.pdf
 ```
+
+Why this design:
+
+- **Cursor as the music clock.** Pixels lie (same music renders differently
+  across frames); time is video-specific (scroll vs page-jump have different
+  pacing). The cursor is the one signal that's invariant across both — it
+  marks "currently playing" and crosses a barline exactly once per measure.
+- **Per-row grand staff detection.** Multi-system snapshots are common
+  (BV1964 has 3 stacked systems). Each row gets its own y-range and its own
+  barlines list. Cursor.y routes to the correct row.
+- **Self-adaptive clustering.** Staff-line spacing `s` is measured from the
+  data; cluster thresholds (within-staff, treble-bass, system-system) are
+  multiples of `s`. This handles both spacious (BV1964 `s≈15`) and compressed
+  (BV1Dq4 `s≈2`) layouts without per-video tuning.
+- **phash scroll/jump disambiguation.** At every scene boundary the last
+  measure of the old scene is compared against the first measure of the new
+  scene. Visually identical → it was just a scroll, don't duplicate.
+  Different → it was a jump or page turn, both emit.
 
 ---
 
-## How it works
+## How the legacy OMR pipeline works
 
 ```
 URL ──► download (yt-dlp)
@@ -109,61 +165,111 @@ URL ──► download (yt-dlp)
                                  └──► or compose_pdf (image stack)
 ```
 
-Highlights:
-
-- **Per-system OMR**, not per-page. Audiveris does best when fed one grand staff
-  at a time — multi-system input gets misread as parallel voices.
-- **SMART2 slicing** uses connected-component analysis to crop each system so
-  that off-staff ledger notes / glissandos stay with their own staff and the
-  neighbor's notes get erased — fixes both *clipped extremes* and *bleed-in*.
-- **Popup-tolerant dedup** detects iOS-style notification banners by the
-  absence of long horizontal staff lines in the top region and drops the
-  contaminated slice, letting recovery dense-sample for a clean instance.
-
 ---
 
 ## Tuning
 
-Frame extraction (`src/sheetsnap/frames.py:FrameExtractConfig`):
+Most cursor-pipeline parameters are self-adapting from the video, but a
+few constants are at the top of each module:
 
-| Setting | Default | Tweak when |
+| Where | Constant | Purpose |
 |---|---|---|
-| `fps` | 2.0 | Animations turn pages faster than 0.5 s |
-| `min_stable_sec` | 1.0 | Pages flick by < 1 s |
-| `hash_threshold` | 10 | You see duplicates or unwanted splits |
+| `cursor.py` | `_H_LO/_HI`, `_S_LO/_HI`, `_V_LO` | HSV mask for cursor color (default = Synthesia cyan) |
+| `cursor.py` | `_MIN_AREA`, `_MIN_H_PX`, `_MIN_ASPECT` | Cursor shape gates — lowered to 25/14/0.8 to support thin 1-px cursors |
+| `barlines.py` | `INK_THRESH` | Faint staff lines need lower (180 default; lower if greyscale faint) |
+| `barlines.py` | `DEFAULT_GAP_FILL_FRAC` | Column ink fraction in inter-staff gap to call it a barline |
+| `barlines.py` | `DEFAULT_LEFT_MARGIN_PX` | Skip leftmost N px past `sheet_left` (brace area) |
+| `measures.py` | `DEFAULT_SCROLL_OVERLAP_HAMMING` | phash distance threshold for scroll-overlap detection |
+| `_spike_measures.py` | `fps` | 4 default; raise to 6-8 if scenes are very short |
 
-System detection (`src/sheetsnap/systems.py`): tuned for piano grand staff.
-Change `STAFF_HEIGHT_FRAC`, `GRAND_GAP_TOL`, `RIGHT_FILL_MIN` for non-piano
-layouts.
-
-System dedup (`src/sheetsnap/continuity.py`):
-
-| Setting | Default | Effect |
-|---|---|---|
-| `SYS_HASH_THRESHOLD` | 18 | Higher → more aggressive dedup |
-| `RECOVERY_FPS` | 8.0 | Dense-sample rate when gap detected |
+Legacy OMR pipeline tuning (`src/sheetsnap/continuity.py`, `frames.py`,
+`systems.py`) is unchanged.
 
 ---
 
-## Roadmap / known limits
+## Tested on
 
-- **Scrolling sheets**: current pipeline assumes static pages. The plan is
-  measure-level phash dedup so a scrolling layout's same measure across frames
-  collapses to one entry.
-- **Non-piano staves**: hard-coded `n_staves == 2`. Lift to make solo violin /
-  vocal scores work.
-- **Handwritten / sketchy notation**: OMR engines can't transcribe; the
-  image-PDF path still works fine.
-- **OMR ceiling**: even at 1080p source, Audiveris / oemer top out around 80 %
-  note accuracy. Treat the MusicXML output as a *first pass*, not ground truth.
+| Video | Layout | Cursor | Measures detected | Notes |
+|---|---|---|---|---|
+| BV1964y127CY | Full-frame, 3 stacked systems | Highlight 50×44 | 255 | Page-jump multi-system |
+| BV1kbqBBqEBy | Top-strip sheet + Synthesia roll | Thin bar 1×35 | 129 | Required `_MIN_AREA = 25` |
+
+---
+
+## TODO
+
+### Engineering
+
+- [ ] **Streaming frame processing.** `trajectory.analyze_trajectory` currently
+      holds every sampled frame's image in memory; at 1080p × 6 fps × 4 min
+      that's ~12 GB and OOMs. Refactor to a single-pass iterator that only
+      keeps each scene's representative frame (cursor.x maximum so far).
+- [ ] **Pipeline integration.** Wire the cursor pipeline into `sheetsnap run`
+      as `--mode cursor`. Right now it only runs via `_spike_measures.py`.
+- [ ] **Multi-page (x, y) cursor routing.** Each `GrandStaffRow` already
+      carries its barlines x-range; routing should use both cursor.y AND
+      cursor.x so MuseScore-style snapshots (3 pages side-by-side) work.
+- [ ] **Partial system fallback.** When a grand staff's bass extends past the
+      frame, only its treble cluster is detected and the whole row is dropped.
+      Recover by pairing a lone treble with a virtual bass at frame bottom.
+
+### Auto-tuning / UX
+
+- [ ] **`--cursor-bbox` flag.** User clicks once on the cursor in any frame;
+      derive HSV range + shape directly. Eliminates 80 % of per-video cursor
+      tuning (`_MIN_AREA`, hue gates, etc.) and gives a hint for the sheet ROI.
+- [ ] **`--n-measures` flag for hill-climb tuning.** When the user knows the
+      total measure count, sweep `fps / gap_fill_frac / grand_staff_gap_mult /
+      ink_thresh` to minimize `|detected - expected|`. Turns blind tuning into
+      a single-number optimization target.
+- [ ] **Auto-ROI detection.** Scan the first ~30 s for the y-band with the
+      highest density of long horizontal lines (= the staff area) and
+      auto-set ROI. User just pastes the URL.
+- [ ] **Cascade cursor calibration.** Strict default → if 0 candidates,
+      retry with looser `_MIN_AREA / _MIN_H_PX / _MIN_ASPECT`. Last resort:
+      ask user to mark cursor manually.
+- [ ] **Self-check warnings.** After emitting measures, run sanity checks
+      (sequence too short relative to video duration, all measures identical
+      phash, etc.) and warn the user *before* they discover bad output.
+
+### Layout / output PDF
+
+- [ ] **Row-aligned widths.** Currently measures pack greedily into rows of
+      whatever-fits. Align widths within a row (or even per-system) so the
+      output reads like real sheet music instead of an irregular collage.
+- [ ] **Clef + key signature header per row.** The leftmost ~30 px of each
+      scene is dropped (brace + clef + keysig area). Output PDF should
+      synthesize a header strip at the start of each PDF row so readers
+      know what key/clef they're looking at.
+- [ ] **Page + measure numbering.** Currently sequence.json has indices but
+      the PDF has no labels. Add measure-number labels on first measure of
+      each row + page numbers in footer.
+- [ ] **Section / repeat annotations.** Cluster all measures by phash;
+      sections that repeat verbatim later in the piece could be marked with
+      a "= measures N..M" footnote on the second occurrence, instead of
+      pretending they're new.
+- [ ] **Adaptive measure height.** Fixed `row_h=220 px` works for the test
+      videos but is wrong for very-dense or very-sparse pieces. Scale by
+      detected grand-staff height.
+
+### Quality / testing
+
+- [ ] **Test fixtures.** Pin the known bugs that have already bitten us:
+      scene-0 back-fill, detection-gap recovery, scroll-vs-jump phash,
+      `y_top = treble_top` (not bottom). One small fixture image per test.
+- [ ] **Smoke tests with expected measure counts.** `test_bv1964_yields_~250`,
+      `test_bv1kbq_yields_~122`. Catches parameter regressions immediately.
+- [ ] **Visual diff vs SOTA.** Compare `score_measures.pdf` against the
+      legacy `score_visual_480p.pdf` page-by-page; flag missing measures
+      or duplicated runs.
 
 ---
 
 ## Contributing
 
-Issues and PRs welcome. The code is intentionally light on abstraction so it's
-easy to fork and adapt to another video style — most assumptions are localized
-to a handful of constants at the top of each module.
+Issues and PRs welcome. The code is intentionally light on abstraction so
+it's easy to fork and adapt to another video style — most assumptions are
+localized to a handful of constants at the top of each module.
 
 ## License
 

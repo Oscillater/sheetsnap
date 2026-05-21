@@ -80,6 +80,73 @@ def systems_to_pdf(system_paths: list[Path], out_pdf: Path, per_page: int = 6) -
     return out_pdf
 
 
+def measures_to_pdf(
+    measure_paths: list[Path],
+    out_pdf: Path,
+    *,
+    row_h: int = 220,           # pixel height each measure is scaled to
+    row_gap: int = 30,          # vertical gap between rows
+) -> Path:
+    """Pack measure images in row-major order onto A4 pages.
+
+    Each measure is scaled to `row_h` height (preserving aspect ratio).
+    Measures are placed left-to-right until the row would overflow page
+    width, then wrap to next row. When the page is full, start a new
+    page. Output preserves playback order (which is the list order)."""
+    if not measure_paths:
+        raise RuntimeError("no measures to render")
+
+    content_w = A4_W - 2 * MARGIN
+    content_h = A4_H - 2 * MARGIN
+
+    # Pre-load + scale every measure to fixed row_h.
+    imgs: list[Image.Image] = []
+    for p in measure_paths:
+        img = Image.open(p).convert("L")
+        img = _trim_borders(img)
+        scale = row_h / img.height
+        new_w = max(1, int(img.width * scale))
+        img = img.resize((new_w, row_h), Image.LANCZOS)
+        imgs.append(img)
+
+    # Greedy pack into rows.
+    rows: list[list[Image.Image]] = [[]]
+    row_w = 0
+    measure_gap = 12
+    for img in imgs:
+        added = img.width + (measure_gap if rows[-1] else 0)
+        if rows[-1] and row_w + added > content_w:
+            rows.append([img])
+            row_w = img.width
+        else:
+            rows[-1].append(img)
+            row_w += added
+
+    # Pack rows into pages.
+    rows_per_page = max(1, (content_h + row_gap) // (row_h + row_gap))
+
+    page_bytes: list[bytes] = []
+    for i in range(0, len(rows), rows_per_page):
+        canvas = Image.new("L", (A4_W, A4_H), 255)
+        for ri, row in enumerate(rows[i:i + rows_per_page]):
+            row_total_w = sum(img.width for img in row) + measure_gap * max(0, len(row) - 1)
+            x = MARGIN + (content_w - row_total_w) // 2
+            y = MARGIN + ri * (row_h + row_gap)
+            for img in row:
+                canvas.paste(img, (x, y))
+                x += img.width + measure_gap
+        buf = io.BytesIO()
+        canvas.save(buf, format="PNG")
+        page_bytes.append(buf.getvalue())
+
+    out_pdf.parent.mkdir(parents=True, exist_ok=True)
+    a4_pt = (img2pdf.mm_to_pt(210), img2pdf.mm_to_pt(297))
+    layout = img2pdf.get_layout_fun(a4_pt)
+    with open(out_pdf, "wb") as f:
+        f.write(img2pdf.convert(page_bytes, layout_fun=layout))
+    return out_pdf
+
+
 if __name__ == "__main__":
     import sys
     src = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("workdir/BV1964y127CY/systems_888p")

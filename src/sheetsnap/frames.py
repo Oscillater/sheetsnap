@@ -71,9 +71,18 @@ def _binarize(bgr) -> np.ndarray:
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     sat = hsv[:, :, 1]
     val = hsv[:, :, 2]
-    # Mask only the bright translucent playback cursor (saturated AND bright).
-    # Real dark blue staves keep V low and survive.
-    cursor_mask = ((sat > 40) & (val > 170)).astype(np.uint8) * 255
+    # Mask the bright translucent playback cursor. Different apps use
+    # different tint strengths — Synthesia-style players use a lightly
+    # tinted cyan/blue with S ≈ 15-40, the writing-animation video used
+    # a heavier blue. Restrict by H to the blue/cyan band so we don't
+    # accidentally clobber ink: real notation has either S = 0 (pure
+    # gray) or V < 170 (dark blue staves still survive).
+    hue = hsv[:, :, 0]
+    cursor_mask = (
+        (hue >= 90) & (hue <= 140)
+        & (sat > 10) & (sat < 100)
+        & (val > 170)
+    ).astype(np.uint8) * 255
     cursor_mask = cv2.dilate(cursor_mask, np.ones((3, 3), np.uint8), iterations=2)
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).copy()
     gray[cursor_mask > 0] = 255

@@ -12,6 +12,11 @@ wheels/
 # uv lock & caches
 .uv-cache/
 
+# Test / lint caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
 # IDE / editor
 .idea/
 .vscode/
@@ -21,10 +26,18 @@ wheels/
 .DS_Store
 Thumbs.db
 
+# Secrets / env
+.env
+.env.*
+*.secret
+
 # Project working data (downloads, intermediate artifacts, large outputs)
 workdir/
 presets/
 cookies_*.txt
+tmp/
+tmp_*/
+*.log
 *.pdf
 *.mp4
 *.m4a
